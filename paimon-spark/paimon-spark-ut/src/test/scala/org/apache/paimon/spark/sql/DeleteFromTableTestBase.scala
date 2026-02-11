@@ -519,6 +519,58 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon delete: pk dv fast path PoC") {
+    withTable("t") {
+      println("[TEST] Starting PK DV fast path PoC test")
+
+      // Create table with PK, DV enabled, and file index on the column we'll delete by
+      sql(s"""
+             |CREATE TABLE t (id INT, data INT)
+             |TBLPROPERTIES (
+             |  'deletion-vectors.enabled' = 'true',
+             |  'primary-key' = 'id',
+             |  'file-index.bitmap.columns' = 'data'
+             |)
+        """.stripMargin)
+
+      // Insert test data - force single file per partition for predictable file index
+      sql("INSERT INTO t SELECT /*+ REPARTITION(1) */ id, id AS data FROM range(1, 11)")
+      println("[TEST] Inserted data, verifying initial state")
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), (1 to 10).map(i => Row(i, i)))
+
+      // Enable the fast path PoC feature
+      val originalProps = System.getProperties.clone().asInstanceOf[java.util.Properties]
+      try {
+        System.setProperty("paimon.pk.delete.fastpath.enabled", "true")
+        println("[TEST] Enabled fast path via system property")
+
+        // Perform delete that should use fast path (data column has file index)
+        println("[TEST] Executing DELETE FROM t WHERE data = 5")
+        sql("DELETE FROM t WHERE data = 5")
+
+        // Verify the delete worked
+        println("[TEST] Verifying delete results")
+        checkAnswer(
+          sql("SELECT * FROM t ORDER BY id"),
+          (1 to 10).filter(_ != 5).map(i => Row(i, i)))
+
+        // Verify we still have the right snapshot behavior
+        val table = loadTable("t")
+        val latestSnapshot = table.latestSnapshot().get()
+        assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.COMPACT))
+
+        // Log for debugging - check if fast path was actually used
+        println(s"[TEST DEBUG] Latest snapshot ID: ${latestSnapshot.id}")
+        println("[TEST] Test completed successfully")
+
+      } finally {
+        // Restore original system properties
+        System.setProperties(originalProps)
+        println("[TEST] Restored original system properties")
+      }
+    }
+  }
+
   test("Paimon delete: delete with range condition") {
     withTable("t") {
       sql(s"CREATE TABLE t (id INT, v INT)")
